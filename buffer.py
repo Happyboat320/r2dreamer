@@ -133,9 +133,18 @@ class Buffer:
         self._online = OnlineQueue(self.batch_length + 1, 2 * self.batch_size) if config.online else None
         self._update_latents = bool(config.update_latents)
 
+    def _ensure_memmap_subdirs(self, keys):
+        """Create parent directories for flat keys containing '/' (e.g., Minecraft's log_inventory/*)."""
+        if not self.is_disk_storage or self._buffer.storage.initialized:
+            return
+        for key in keys:
+            if "/" in key:
+                (self._memmap_dir / key).parent.mkdir(parents=True, exist_ok=True)
+
     def add_transition(self, data):
         # Pack before moving/writing to storage so both RAM footprint and PCIe traffic stay minimal.
         packed = _pack_tensordict(data)
+        self._ensure_memmap_subdirs(packed.keys())
         # (B, ...) -> (B, 1, ...)
         coords = self._buffer.extend(packed.unsqueeze(1))
         if self._online is not None:
@@ -354,6 +363,7 @@ class Buffer:
 
     def _reinsert_rows(self, data: TensorDict, cursor: int):
         # Reinsert the oldest rows first. Online windows start fresh with the reset environments.
+        self._ensure_memmap_subdirs(data.keys())
         for part in (data[cursor:], data[:cursor]):
             for start in range(0, len(part), 256):
                 batch = _pack_tensordict(part[start : start + 256]).to(self.storage_device)
