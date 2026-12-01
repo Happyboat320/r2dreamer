@@ -13,13 +13,18 @@ def save(path, agent, trainer):
     archive.mkdir(exist_ok=True)
     _save(archive / f"step_{trainer.step}.pt", weights)
 
-    # Only the rolling checkpoint carries replay and the rest of the training state.
+    # Stream populated replay rows directly to a sidecar binary file to avoid duplicating
+    # the entire replay buffer in host RAM when the buffer is only partially full.
+    replay_path = path.with_suffix(".replay.bin")
+    replay_state = trainer.replay_buffer.save_to_disk(replay_path)
+
+    # Only the rolling checkpoint carries replay metadata and the rest of the training state.
     state = {
         **weights,
         "optims_state_dict": tools.recursively_collect_optim_state_dict(agent),
         "agent_training": agent.training_state_dict(),
         "trainer": trainer.state_dict(),
-        "replay": trainer.replay_buffer.state_dict(),
+        "replay": replay_state,
         "rng": {
             "python": random.getstate(),
             "numpy": np.random.get_state(),
@@ -55,7 +60,7 @@ def load(path, agent, trainer):
     tools.recursively_load_optim_state_dict(agent, optimizers)
     agent.load_training_state_dict(state["agent_training"])
     trainer.load_state_dict(state["trainer"])
-    trainer.replay_buffer.load_state_dict(state["replay"], trainer.train_envs.env_num)
+    trainer.replay_buffer.load_from_disk(state["replay"], path.parent, trainer.train_envs.env_num)
 
     rng = state["rng"]
     random.setstate(rng["python"])
