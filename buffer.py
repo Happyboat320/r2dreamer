@@ -5,7 +5,7 @@ from pathlib import Path
 
 import torch
 from tensordict import TensorDict
-from torchrl.data.replay_buffers import LazyTensorStorage, ReplayBuffer
+from torchrl.data.replay_buffers import LazyMemmapStorage, LazyTensorStorage, ReplayBuffer
 from torchrl.data.replay_buffers.samplers import SliceSampler
 
 # Compact storage dtypes used inside the replay buffer to cut host/GPU RAM and PCIe traffic.
@@ -19,6 +19,7 @@ COMPACT_STORAGE_DTYPES = {
 }
 
 REPLAY_RAW_FORMAT = "raw_v1"
+REPLAY_MEMMAP_FORMAT = "memmap_v1"
 
 
 def _pack_tensor(key: str, tensor: torch.Tensor) -> torch.Tensor:
@@ -88,14 +89,41 @@ class OnlineQueue:
 
 
 class Buffer:
-    def __init__(self, config):
+    def __init__(self, config, logdir=None):
         self.device = torch.device(config.device)
-        self.storage_device = torch.device(config.storage_device)
         self.batch_size = int(config.batch_size)
         self.batch_length = int(config.batch_length)
         self.num_eps = 0
+        max_size = int(config.max_size)
+
+        storage_spec = str(config.storage_device)
+        if storage_spec.lower() == "disk":
+            # Disk-backed mmap storage keeps large replay buffers on NVMe SSD without eating container RAM.
+            self.is_disk_storage = True
+            self.storage_device = torch.device("cpu")
+            memmap_dir = getattr(config, "memmap_dir", None)
+            if memmap_dir is not None:
+                self._memmap_dir = Path(memmap_dir).expanduser()
+            elif logdir is not None:
+                self._memmap_dir = Path(logdir).expanduser() / "replay_memmap"
+            else:
+                raise ValueError("buffer.storage_device='disk' requires buffer.memmap_dir or logdir")
+            self._memmap_dir.mkdir(parents=True, exist_ok=True)
+            storage = LazyMemmapStorage(
+                max_size=max_size,
+                scratch_dir=str(self._memmap_dir),
+                device="cpu",
+                ndim=2,
+                existsok=True,
+            )
+        else:
+            self.is_disk_storage = False
+            self._memmap_dir = None
+            self.storage_device = torch.device(storage_spec)
+            storage = LazyTensorStorage(max_size=max_size, device=self.storage_device, ndim=2)
+
         self._buffer = ReplayBuffer(
-            storage=LazyTensorStorage(max_size=config.max_size, device=self.storage_device, ndim=2),
+            storage=storage,
             sampler=SliceSampler(
                 num_slices=self.batch_size, end_key=None, traj_key="episode", truncated_key=None, strict_length=True
             ),
@@ -172,10 +200,29 @@ class Buffer:
         return self._buffer.storage.shape.numel()
 
     def save_to_disk(self, replay_path: Path, chunk_rows: int = 1024):
-        """Stream only the populated replay rows directly to disk with bounded RAM overhead."""
+        """Persist replay metadata for disk-backed memmap storage, or stream RAM/GPU rows directly to disk."""
         storage = self._buffer.storage
         if not len(storage):
             return None
+        if self.is_disk_storage:
+            # The memmap tensors already live on disk under self._memmap_dir; avoid duplicating them.
+            rows, env_num = int(storage.shape[0]), int(storage.shape[1])
+            memmap_resolved = self._memmap_dir.resolve()
+            ckpt_dir = replay_path.parent.resolve()
+            saved_dir = (
+                str(memmap_resolved.relative_to(ckpt_dir))
+                if memmap_resolved.is_relative_to(ckpt_dir)
+                else str(memmap_resolved)
+            )
+            return {
+                "format": REPLAY_MEMMAP_FORMAT,
+                "dir": saved_dir,
+                "rows": rows,
+                "env_num": env_num,
+                "len": int(storage._len),
+                "writer_cursor": int(self._buffer._writer._cursor),
+                "write_count": int(self._buffer.write_count),
+            }
         # `storage[:]` is a zero-copy view over only the populated rows (used_rows, env_num, ...).
         data = storage[:]
         rows, env_num = int(data.shape[0]), int(data.shape[1])
@@ -210,14 +257,45 @@ class Buffer:
         return manifest
 
     def load_from_disk(self, state, checkpoint_dir: Path, env_num: int):
-        """Restore replay rows from either the streaming raw binary file or a legacy dict."""
+        """Restore replay rows from memmap metadata, streaming raw binary file, or a legacy dict."""
         if state is None:
             return
         if "data" in state:
             self.load_state_dict(state, env_num)
             return
-        if state.get("format") != REPLAY_RAW_FORMAT:
-            raise ValueError(f"Unsupported replay checkpoint format: {state.get('format')}")
+
+        fmt = state.get("format")
+        if fmt == REPLAY_MEMMAP_FORMAT:
+            rows = int(state["rows"])
+            saved_env_num = int(state["env_num"])
+            if saved_env_num != env_num:
+                raise ValueError(f"Checkpoint replay has {saved_env_num} environments, expected {env_num}")
+            capacity = (int(self._buffer.storage.max_size) + env_num - 1) // env_num
+            if rows > capacity:
+                raise ValueError("buffer.max_size is too small for the checkpoint replay")
+
+            saved_dir = Path(state["dir"])
+            if not saved_dir.is_absolute():
+                saved_dir = checkpoint_dir / saved_dir
+            loaded = TensorDict.load_memmap(str(saved_dir))
+            if self.is_disk_storage and self._memmap_dir.resolve() == saved_dir.resolve():
+                if int(loaded.shape[0]) != capacity:
+                    raise ValueError(
+                        "Cannot reattach memmap in-place with a different buffer.max_size; "
+                        "keep max_size unchanged or point buffer.memmap_dir to a new directory."
+                    )
+                storage = self._buffer.storage
+                storage._storage = loaded
+                storage.initialized = True
+                storage._len = int(state["len"])
+                self._buffer._writer._cursor = int(state["writer_cursor"])
+                self._buffer._write_count = int(state["write_count"])
+                return
+            self._reinsert_rows(loaded[:rows], int(state["writer_cursor"]) % rows)
+            return
+
+        if fmt != REPLAY_RAW_FORMAT:
+            raise ValueError(f"Unsupported replay checkpoint format: {fmt}")
 
         rows = int(state["rows"])
         saved_env_num = int(state["env_num"])

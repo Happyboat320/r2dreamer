@@ -23,7 +23,8 @@ buffer:
   batch_length: ${batch_length}
   max_size: 5e5
   device: ${device}
-  storage_device: ${device}
+  storage_device: ${device}  # 'cuda:0', 'cpu', or 'disk' (NVMe mmap via LazyMemmapStorage)
+  memmap_dir: null           # Defaults to ${logdir}/replay_memmap when storage_device='disk'
   online: True
   update_latents: False
 

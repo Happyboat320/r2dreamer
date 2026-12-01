@@ -37,7 +37,7 @@ def main(config):
     # save config
     logger.log_hydra_config(config)
 
-    replay_buffer = Buffer(config.buffer)
+    replay_buffer = Buffer(config.buffer, logdir=logdir)
 
     print("Create envs.")
     train_envs, eval_envs, obs_space, act_space = make_envs(config.env)
